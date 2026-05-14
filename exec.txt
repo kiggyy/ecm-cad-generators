@@ -1,0 +1,6 @@
+exec(
+    open(r"C:\_work\ECM\dbdtd\with-holders.py", encoding="utf-8").read(),
+    {
+        "CONFIG_JSON_PATH": r"C:\_work\ECM\dbdtd\test1\test.json"
+    }
+)

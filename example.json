@@ -1,0 +1,27 @@
+{
+  "size_x": 100.0,
+  "size_y": 60.0,
+
+  "points_csv_path": "points.csv",
+  "holders_csv_path": "holders.csv",
+  "output_path": "result.FCStd",
+
+  "base_height": 4.0,
+
+  "cylinder_diameter": 7.0,
+  "hole_diameter": 3.0,
+  "hole_depth": 6.0,
+
+  "holder": {
+    "hx": 12.0,
+    "hy": 16.0,
+    "hz": 10.0,
+
+    "pw": 6.0,
+    "ph": 8.0,
+    "pz": 7.0,
+
+    "dz": 2.0,
+    "dd": 2.5
+  }
+}
