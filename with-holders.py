@@ -6,29 +6,15 @@ import FreeCAD as App
 import FreeCADGui as Gui
 
 
-# =========================
-# ЗАГРУЗКА JSON
-# =========================
-
-CONFIG_JSON_PATH = globals().get(
-    "CONFIG_JSON_PATH",
-    r"C:\temp\config.json"
-)
-
+CONFIG_JSON_PATH = globals().get("CONFIG_JSON_PATH", r"C:\temp\config.json")
 CONFIG_JSON_PATH = os.path.abspath(CONFIG_JSON_PATH)
 CONFIG_DIR = os.path.dirname(CONFIG_JSON_PATH)
 
 
 def resolve_path(path_value):
-    """
-    Абсолютный путь возвращается как есть.
-    Относительный путь считается относительно директории config.json.
-    """
     path_value = os.path.expandvars(os.path.expanduser(str(path_value)))
-
     if os.path.isabs(path_value):
         return path_value
-
     return os.path.abspath(os.path.join(CONFIG_DIR, path_value))
 
 
@@ -38,6 +24,11 @@ with open(CONFIG_JSON_PATH, "r", encoding="utf-8") as f:
 
 SIZE_X = float(CFG["size_x"])
 SIZE_Y = float(CFG["size_y"])
+
+EXTEND_XY = float(CFG.get("extend_xy", 0.0))
+TOTAL_HEIGHT = float(CFG.get("total_height", 0.0))
+
+INVERSE = str(CFG.get("inverse", "")).lower().replace(",", "").replace(" ", "")
 
 POINTS_CSV_PATH = resolve_path(CFG["points_csv_path"])
 HOLDERS_CSV_PATH = resolve_path(CFG["holders_csv_path"])
@@ -63,11 +54,15 @@ DZ = float(HOLDER_CFG["dz"])
 DD = float(HOLDER_CFG["dd"])
 
 
-# =========================
-# CSV
-# =========================
+def apply_inverse(x, y):
+    if "x" in INVERSE:
+        x = SIZE_X - x
+    if "y" in INVERSE:
+        y = SIZE_Y - y
+    return x, y
 
-def read_csv_points(csv_path, expected_cols):
+
+def read_csv_points(csv_path, expected_cols, apply_inv=True):
     points = []
 
     with open(csv_path, newline="", encoding="utf-8-sig") as f:
@@ -97,6 +92,9 @@ def read_csv_points(csv_path, expected_cols):
             except ValueError:
                 raise ValueError(f"Ошибка CSV в строке {row_num}: {row}")
 
+            if apply_inv and expected_cols >= 2:
+                values[0], values[1] = apply_inverse(values[0], values[1])
+
             points.append(tuple(values))
 
     return points
@@ -112,11 +110,12 @@ def nearest_base_edge(x, y):
     return min(distances, key=distances.get)
 
 
-# =========================
-# ЦИЛИНДРЫ С ГЛУХИМИ ОТВЕРСТИЯМИ
-# =========================
+def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
+    z = TOTAL_HEIGHT - raw_z if TOTAL_HEIGHT > 0 else raw_z
 
-def make_cylinder_with_blind_hole(doc, index, x, y, z):
+    if z <= 0:
+        return None
+
     outer_radius = CYLINDER_DIAMETER / 2.0
     hole_radius = HOLE_DIAMETER / 2.0
 
@@ -149,10 +148,6 @@ def make_cylinder_with_blind_hole(doc, index, x, y, z):
     return cut
 
 
-# =========================
-# HOLDER
-# =========================
-
 def make_wall_hole(doc, name, center, direction, length):
     direction = direction.normalize()
     base = center - direction.multiply(length / 2.0)
@@ -167,11 +162,13 @@ def make_wall_hole(doc, name, center, direction, length):
     return hole
 
 
-def make_holder(doc, index, x, y):
-    edge = nearest_base_edge(x, y)
+def make_holder(doc, index, input_x, input_y):
+    edge = nearest_base_edge(input_x, input_y)
 
     short_side = min(HX, HY)
     long_side = max(HX, HY)
+
+    holder_z = BASE_HEIGHT + HZ
 
     if edge in ("LEFT", "RIGHT"):
         holder_x = short_side
@@ -183,10 +180,7 @@ def make_holder(doc, index, x, y):
         wall_span = holder_x
 
     if PW >= wall_span:
-        raise ValueError(
-            f"PW слишком большой для Holder_{index:03d}: "
-            f"не остаются боковые стенки"
-        )
+        raise ValueError(f"PW слишком большой для Holder_{index:03d}")
 
     if PH <= 0 or PZ <= 0:
         raise ValueError("PH и PZ должны быть больше нуля")
@@ -194,16 +188,29 @@ def make_holder(doc, index, x, y):
     if DZ < 0 or DZ > PZ:
         raise ValueError("DZ должен быть в диапазоне от 0 до PZ")
 
-    holder_min_x = x - holder_x / 2.0
-    holder_min_y = y - holder_y / 2.0
+    if PZ > holder_z:
+        raise ValueError("PZ больше полной высоты holder-а")
+
+    if edge == "LEFT":
+        holder_min_x = -holder_x
+        holder_min_y = input_y - holder_y / 2.0
+    elif edge == "RIGHT":
+        holder_min_x = SIZE_X
+        holder_min_y = input_y - holder_y / 2.0
+    elif edge == "BOTTOM":
+        holder_min_x = input_x - holder_x / 2.0
+        holder_min_y = -holder_y
+    elif edge == "TOP":
+        holder_min_x = input_x - holder_x / 2.0
+        holder_min_y = SIZE_Y
 
     holder = doc.addObject("Part::Box", f"Holder_{index:03d}")
     holder.Length = holder_x
     holder.Width = holder_y
-    holder.Height = HZ
-    holder.Placement.Base = App.Vector(holder_min_x, holder_min_y, BASE_HEIGHT)
+    holder.Height = holder_z
+    holder.Placement.Base = App.Vector(holder_min_x, holder_min_y, 0)
 
-    pocket_z = BASE_HEIGHT + HZ - PZ
+    pocket_z = holder_z - PZ
     pocket_height = PZ + 0.1
     hole_z = pocket_z + DZ
 
@@ -217,19 +224,13 @@ def make_holder(doc, index, x, y):
         pocket.Length = PH
         pocket.Width = PW
         pocket.Height = pocket_height
-        pocket.Placement.Base = App.Vector(
-            holder_min_x,
-            y - PW / 2.0,
-            pocket_z,
-        )
+        pocket.Placement.Base = App.Vector(-holder_x, input_y - PW / 2.0, pocket_z)
 
-        axis_x = holder_min_x + PH / 2.0
-
+        axis_x = -holder_x + PH / 2.0
         centers = [
-            App.Vector(axis_x, y - PW / 2.0 - wall_thickness / 2.0, hole_z),
-            App.Vector(axis_x, y + PW / 2.0 + wall_thickness / 2.0, hole_z),
+            App.Vector(axis_x, input_y - PW / 2.0 - wall_thickness / 2.0, hole_z),
+            App.Vector(axis_x, input_y + PW / 2.0 + wall_thickness / 2.0, hole_z),
         ]
-
         direction = App.Vector(0, 1, 0)
 
     elif edge == "RIGHT":
@@ -237,37 +238,29 @@ def make_holder(doc, index, x, y):
         pocket.Width = PW
         pocket.Height = pocket_height
         pocket.Placement.Base = App.Vector(
-            holder_min_x + holder_x - PH,
-            y - PW / 2.0,
+            SIZE_X + holder_x - PH,
+            input_y - PW / 2.0,
             pocket_z,
         )
 
-        axis_x = holder_min_x + holder_x - PH / 2.0
-
+        axis_x = SIZE_X + holder_x - PH / 2.0
         centers = [
-            App.Vector(axis_x, y - PW / 2.0 - wall_thickness / 2.0, hole_z),
-            App.Vector(axis_x, y + PW / 2.0 + wall_thickness / 2.0, hole_z),
+            App.Vector(axis_x, input_y - PW / 2.0 - wall_thickness / 2.0, hole_z),
+            App.Vector(axis_x, input_y + PW / 2.0 + wall_thickness / 2.0, hole_z),
         ]
-
         direction = App.Vector(0, 1, 0)
 
     elif edge == "BOTTOM":
         pocket.Length = PW
         pocket.Width = PH
         pocket.Height = pocket_height
-        pocket.Placement.Base = App.Vector(
-            x - PW / 2.0,
-            holder_min_y,
-            pocket_z,
-        )
+        pocket.Placement.Base = App.Vector(input_x - PW / 2.0, -holder_y, pocket_z)
 
-        axis_y = holder_min_y + PH / 2.0
-
+        axis_y = -holder_y + PH / 2.0
         centers = [
-            App.Vector(x - PW / 2.0 - wall_thickness / 2.0, axis_y, hole_z),
-            App.Vector(x + PW / 2.0 + wall_thickness / 2.0, axis_y, hole_z),
+            App.Vector(input_x - PW / 2.0 - wall_thickness / 2.0, axis_y, hole_z),
+            App.Vector(input_x + PW / 2.0 + wall_thickness / 2.0, axis_y, hole_z),
         ]
-
         direction = App.Vector(1, 0, 0)
 
     elif edge == "TOP":
@@ -275,18 +268,16 @@ def make_holder(doc, index, x, y):
         pocket.Width = PH
         pocket.Height = pocket_height
         pocket.Placement.Base = App.Vector(
-            x - PW / 2.0,
-            holder_min_y + holder_y - PH,
+            input_x - PW / 2.0,
+            SIZE_Y + holder_y - PH,
             pocket_z,
         )
 
-        axis_y = holder_min_y + holder_y - PH / 2.0
-
+        axis_y = SIZE_Y + holder_y - PH / 2.0
         centers = [
-            App.Vector(x - PW / 2.0 - wall_thickness / 2.0, axis_y, hole_z),
-            App.Vector(x + PW / 2.0 + wall_thickness / 2.0, axis_y, hole_z),
+            App.Vector(input_x - PW / 2.0 - wall_thickness / 2.0, axis_y, hole_z),
+            App.Vector(input_x + PW / 2.0 + wall_thickness / 2.0, axis_y, hole_z),
         ]
-
         direction = App.Vector(1, 0, 0)
 
     for side, center in enumerate(centers, start=1):
@@ -312,26 +303,21 @@ def make_holder(doc, index, x, y):
 
         current = cut
 
-    current.Label = f"HolderWithPocketAndWallHoles_{index:03d}"
+    current.Label = f"HolderOutsideWithPocketAndWallHoles_{index:03d}"
     return current
 
-
-# =========================
-# ОСНОВНАЯ СБОРКА
-# =========================
 
 def build_model():
     doc = App.newDocument("GeneratedPart")
 
     base = doc.addObject("Part::Box", "Base")
-    base.Length = SIZE_X
-    base.Width = SIZE_Y
+    base.Length = SIZE_X + 2 * EXTEND_XY
+    base.Width = SIZE_Y + 2 * EXTEND_XY
     base.Height = BASE_HEIGHT
-    base.Placement.Base = App.Vector(0, 0, 0)
+    base.Placement.Base = App.Vector(-EXTEND_XY, -EXTEND_XY, 0)
 
     for i, (x, y, z) in enumerate(read_csv_points(POINTS_CSV_PATH, 3), start=1):
-        if z > 0:
-            make_cylinder_with_blind_hole(doc, i, x, y, z)
+        make_cylinder_with_blind_hole(doc, i, x, y, z)
 
     for i, (x, y) in enumerate(read_csv_points(HOLDERS_CSV_PATH, 2), start=1):
         make_holder(doc, i, x, y)
@@ -344,6 +330,8 @@ def build_model():
     print(f"JSON: {CONFIG_JSON_PATH}")
     print(f"points.csv: {POINTS_CSV_PATH}")
     print(f"holders.csv: {HOLDERS_CSV_PATH}")
+    print(f"total_height: {TOTAL_HEIGHT}")
+    print(f"extend_xy: {EXTEND_XY}")
     print(f"Готово: {OUTPUT_PATH}")
 
 
