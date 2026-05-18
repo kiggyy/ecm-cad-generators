@@ -4,6 +4,7 @@ import os
 
 import FreeCAD as App
 import FreeCADGui as Gui
+import Mesh
 
 
 CONFIG_JSON_PATH = globals().get("CONFIG_JSON_PATH", r"C:\temp\config.json")
@@ -32,13 +33,28 @@ INVERSE = str(CFG.get("inverse", "")).lower().replace(",", "").replace(" ", "")
 
 POINTS_CSV_PATH = resolve_path(CFG["points_csv_path"])
 HOLDERS_CSV_PATH = resolve_path(CFG["holders_csv_path"])
+
 OUTPUT_PATH = resolve_path(CFG["output_path"])
+OUTPUT_DIR = os.path.dirname(OUTPUT_PATH)
+OUTPUT_BASENAME = os.path.splitext(os.path.basename(OUTPUT_PATH))[0]
+STL_PATH = os.path.join(
+    OUTPUT_DIR,
+    OUTPUT_BASENAME + ".stl"
+)
 
 BASE_HEIGHT = float(CFG.get("base_height", 4.0))
 
 CYLINDER_DIAMETER = float(CFG["cylinder_diameter"])
-HOLE_DIAMETER = float(CFG["hole_diameter"])
+
+# Общая глубина глухого отверстия
 HOLE_DEPTH = float(CFG["hole_depth"])
+
+# Ступенчатое отверстие в цилиндрах:
+# нижний цилиндр + переходный конус + верхний цилиндр
+HOLE_BOTTOM_DIAMETER = float(CFG["hole_bottom_diameter"])
+HOLE_TOP_DIAMETER = float(CFG["hole_top_diameter"])
+HOLE_TOP_HEIGHT = float(CFG["hole_top_height"])
+HOLE_CONE_HEIGHT = float(CFG["hole_cone_height"])
 
 HOLDER_CFG = CFG["holder"]
 
@@ -110,6 +126,25 @@ def nearest_base_edge(x, y):
     return min(distances, key=distances.get)
 
 
+def make_hole_tool_cylinder(doc, name, x, y, z, radius, height):
+    tool = doc.addObject("Part::Cylinder", name)
+    tool.Radius = radius
+    tool.Height = height
+    tool.Placement.Base = App.Vector(x, y, z)
+    tool.ViewObject.Visibility = False
+    return tool
+
+
+def make_hole_tool_cone(doc, name, x, y, z, bottom_radius, top_radius, height):
+    tool = doc.addObject("Part::Cone", name)
+    tool.Radius1 = bottom_radius
+    tool.Radius2 = top_radius
+    tool.Height = height
+    tool.Placement.Base = App.Vector(x, y, z)
+    tool.ViewObject.Visibility = False
+    return tool
+
+
 def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     z = TOTAL_HEIGHT - raw_z if TOTAL_HEIGHT > 0 else raw_z
 
@@ -117,35 +152,88 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
         return None
 
     outer_radius = CYLINDER_DIAMETER / 2.0
-    hole_radius = HOLE_DIAMETER / 2.0
+    bottom_radius = HOLE_BOTTOM_DIAMETER / 2.0
+    top_radius = HOLE_TOP_DIAMETER / 2.0
 
-    if hole_radius >= outer_radius:
-        raise ValueError("hole_diameter должен быть меньше cylinder_diameter")
+    if bottom_radius >= outer_radius or top_radius >= outer_radius:
+        raise ValueError(
+            "Диаметры отверстия должны быть меньше cylinder_diameter"
+        )
+
+    actual_depth = min(HOLE_DEPTH, z)
+
+    top_height = min(HOLE_TOP_HEIGHT, actual_depth)
+    remaining = actual_depth - top_height
+
+    cone_height = min(HOLE_CONE_HEIGHT, remaining)
+    bottom_height = remaining - cone_height
 
     cyl = doc.addObject("Part::Cylinder", f"Cylinder_{index:03d}")
     cyl.Radius = outer_radius
     cyl.Height = z
     cyl.Placement.Base = App.Vector(x, y, BASE_HEIGHT)
 
-    actual_hole_depth = min(HOLE_DEPTH, z)
+    tools = []
 
-    hole = doc.addObject("Part::Cylinder", f"BlindHoleTool_{index:03d}")
-    hole.Radius = hole_radius
-    hole.Height = actual_hole_depth + 0.1
-    hole.Placement.Base = App.Vector(
-        x,
-        y,
-        BASE_HEIGHT + z - actual_hole_depth,
-    )
+    hole_bottom_z = BASE_HEIGHT + z - actual_depth
+    current_z = hole_bottom_z
 
-    cut = doc.addObject("Part::Cut", f"CylinderWithBlindHole_{index:03d}")
-    cut.Base = cyl
-    cut.Tool = hole
+    if bottom_height > 0:
+        tools.append(
+            make_hole_tool_cylinder(
+                doc,
+                f"BlindHoleBottomTool_{index:03d}",
+                x,
+                y,
+                current_z - 0.05,
+                bottom_radius,
+                bottom_height + 0.1,
+            )
+        )
+        current_z += bottom_height
 
-    cyl.ViewObject.Visibility = False
-    hole.ViewObject.Visibility = False
+    if cone_height > 0:
+        tools.append(
+            make_hole_tool_cone(
+                doc,
+                f"BlindHoleConeTool_{index:03d}",
+                x,
+                y,
+                current_z,
+                bottom_radius,
+                top_radius,
+                cone_height,
+            )
+        )
+        current_z += cone_height
 
-    return cut
+    if top_height > 0:
+        tools.append(
+            make_hole_tool_cylinder(
+                doc,
+                f"BlindHoleTopTool_{index:03d}",
+                x,
+                y,
+                current_z,
+                top_radius,
+                top_height + 0.1,
+            )
+        )
+
+    current = cyl
+
+    for n, tool in enumerate(tools, start=1):
+        cut = doc.addObject("Part::Cut", f"CylinderHoleCut_{index:03d}_{n}")
+        cut.Base = current
+        cut.Tool = tool
+
+        current.ViewObject.Visibility = False
+        tool.ViewObject.Visibility = False
+
+        current = cut
+
+    current.Label = f"CylinderWithSteppedBlindHole_{index:03d}"
+    return current
 
 
 def make_wall_hole(doc, name, center, direction, length):
@@ -165,18 +253,17 @@ def make_wall_hole(doc, name, center, direction, length):
 def make_holder(doc, index, input_x, input_y):
     edge = nearest_base_edge(input_x, input_y)
 
-    short_side = min(HX, HY)
-    long_side = max(HX, HY)
-
     holder_z = BASE_HEIGHT + HZ
 
+    # HX — вдоль края базы
+    # HY — наружу / вглубь от края базы
     if edge in ("LEFT", "RIGHT"):
-        holder_x = short_side
-        holder_y = long_side
+        holder_x = HY
+        holder_y = HX
         wall_span = holder_y
     else:
-        holder_x = long_side
-        holder_y = short_side
+        holder_x = HX
+        holder_y = HY
         wall_span = holder_x
 
     if PW >= wall_span:
@@ -325,6 +412,19 @@ def build_model():
     doc.recompute()
     doc.saveAs(OUTPUT_PATH)
 
+    solid_objects = [
+        obj for obj in doc.Objects
+        if hasattr(obj, "Shape") and not obj.ViewObject.Visibility is False
+    ]
+
+    compound = doc.addObject("Part::Compound", "ExportCompound")
+    compound.Links = solid_objects
+
+    doc.recompute()
+
+    Mesh.export([compound], STL_PATH)
+
+    print(f"STL: {STL_PATH}")
     Gui.ActiveDocument.ActiveView.fitAll()
 
     print(f"JSON: {CONFIG_JSON_PATH}")
