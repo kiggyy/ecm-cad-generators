@@ -45,6 +45,14 @@
     "fd": 5.0
   },
 
+  "counterpart": {
+    "height": 5.0,
+    "stands_height": 15.0,
+    "stands_thickness": 5.0,
+    "stands_length": 20.0,
+    "stands_pos_thickness": 1.0
+  },
+
   "_description": {
     "size_x": "Исходный размер платы по X, мм",
     "size_y": "Исходный размер платы по Y, мм",
@@ -85,6 +93,12 @@
     "holder.dd": "Диаметр отверстий в стенках holder-а, мм",
 
     "corner_holes.fs": "Отступ центра углового отверстия от каждого края расширенной базы, мм",
-    "corner_holes.fd": "Диаметр углового отверстия, мм"
+    "corner_holes.fd": "Диаметр углового отверстия, мм",
+
+    "counterpart.height": "Толщина ответной пластины, мм",
+    "counterpart.stands_height": "Высота угловых L-стоек над ответной пластиной, мм",
+    "counterpart.stands_thickness": "Толщина материала угловых L-стоек, мм",
+    "counterpart.stands_length": "Длина каждой стороны угловой L-стойки от угла исходной базы, мм",
+    "counterpart.stands_pos_thickness": "Толщина позиционируемой плоской платы, которая должна лечь в ложе уголков, мм"
   }
 }

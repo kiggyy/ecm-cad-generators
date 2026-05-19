@@ -33,36 +33,23 @@ INVERSE = str(CFG.get("inverse", "")).lower().replace(",", "").replace(" ", "")
 
 POINTS_CSV_PATH = resolve_path(CFG["points_csv_path"])
 HOLDERS_CSV_PATH = resolve_path(CFG["holders_csv_path"])
-
 OUTPUT_PATH = resolve_path(CFG["output_path"])
+
 OUTPUT_DIR = os.path.dirname(OUTPUT_PATH)
-OUTPUT_BASENAME = os.path.splitext(os.path.basename(OUTPUT_PATH))[0]
-STL_PATH = os.path.join(
-    OUTPUT_DIR,
-    OUTPUT_BASENAME + ".stl"
-)
+OUTPUT_BASE = os.path.splitext(os.path.basename(OUTPUT_PATH))[0]
+STL_PATH = os.path.join(OUTPUT_DIR, OUTPUT_BASE + ".stl")
+CP_OUTPUT_PATH = os.path.join(OUTPUT_DIR, OUTPUT_BASE + "_cp.FCStd")
+CP_STL_PATH = os.path.join(OUTPUT_DIR, OUTPUT_BASE + "_cp.stl")
 
 BASE_HEIGHT = float(CFG.get("base_height", 4.0))
 
 CYLINDER_DIAMETER = float(CFG["cylinder_diameter"])
 
-# Общая глубина глухого отверстия
 HOLE_DEPTH = float(CFG["hole_depth"])
-
-# Ступенчатое отверстие в цилиндрах:
-# нижний цилиндр + переходный конус + верхний цилиндр
 HOLE_BOTTOM_DIAMETER = float(CFG["hole_bottom_diameter"])
 HOLE_TOP_DIAMETER = float(CFG["hole_top_diameter"])
 HOLE_TOP_HEIGHT = float(CFG["hole_top_height"])
 HOLE_CONE_HEIGHT = float(CFG["hole_cone_height"])
-
-MUSHROOM_CFG = CFG.get("mushroom", {})
-
-G1H = float(MUSHROOM_CFG.get("g1h", 1.5))
-G1D = float(MUSHROOM_CFG.get("g1d", 4.2))
-G2B = float(MUSHROOM_CFG.get("g2b", 4.8))
-G2T = float(MUSHROOM_CFG.get("g2t", 2.0))
-G2H = float(MUSHROOM_CFG.get("g2h", 3.0))
 
 HOLDER_CFG = CFG["holder"]
 
@@ -77,10 +64,34 @@ PZ = float(HOLDER_CFG["pz"])
 DZ = float(HOLDER_CFG["dz"])
 DD = float(HOLDER_CFG["dd"])
 
+MUSHROOM_CFG = CFG.get("mushroom", {})
+
+G1H = float(MUSHROOM_CFG.get("g1h", 1.5))
+G1D = float(MUSHROOM_CFG.get("g1d", 4.2))
+G2B = float(MUSHROOM_CFG.get("g2b", 4.8))
+G2T = float(MUSHROOM_CFG.get("g2t", 2.0))
+G2H = float(MUSHROOM_CFG.get("g2h", 3.0))
+
 CORNER_HOLES_CFG = CFG.get("corner_holes", {})
 
 FS = float(CORNER_HOLES_CFG.get("fs", 5.0))
 FD = float(CORNER_HOLES_CFG.get("fd", 5.0))
+
+COUNTERPART_CFG = CFG.get("counterpart", {})
+
+COUNTERPART_HEIGHT = float(COUNTERPART_CFG.get("height", 3.0))
+COUNTERPART_STANDS_HEIGHT = float(COUNTERPART_CFG.get("stands_height", 8.0))
+COUNTERPART_STANDS_THICKNESS = float(COUNTERPART_CFG.get("stands_thickness", 2.0))
+COUNTERPART_STANDS_LENGTH = float(COUNTERPART_CFG.get("stands_length", 15.0))
+COUNTERPART_STANDS_POS_THICKNESS = float(
+    COUNTERPART_CFG.get("stands_pos_thickness", 1.0)
+)
+
+def normalized(v):
+    v = App.Vector(v)
+    v.normalize()
+    return v
+
 
 def apply_inverse(x, y):
     if "x" in INVERSE:
@@ -138,11 +149,102 @@ def nearest_base_edge(x, y):
     return min(distances, key=distances.get)
 
 
+def add_box(doc, name, length, width, height, x, y, z):
+    obj = doc.addObject("Part::Box", name)
+    obj.Length = length
+    obj.Width = width
+    obj.Height = height
+    obj.Placement.Base = App.Vector(x, y, z)
+    return obj
+
+
+def add_cylinder(doc, name, radius, height, x, y, z):
+    obj = doc.addObject("Part::Cylinder", name)
+    obj.Radius = radius
+    obj.Height = height
+    obj.Placement.Base = App.Vector(x, y, z)
+    return obj
+
+
+def cut_sequence(doc, base_obj, tools, name_prefix):
+    current = base_obj
+
+    for n, tool in enumerate(tools, start=1):
+        cut = doc.addObject("Part::Cut", f"{name_prefix}_{n:03d}")
+        cut.Base = current
+        cut.Tool = tool
+
+        current.ViewObject.Visibility = False
+        tool.ViewObject.Visibility = False
+
+        current = cut
+
+    return current
+
+
+def export_visible_as_stl(doc, fcstd_path, stl_path, compound_name):
+    doc.recompute()
+
+    visible_shapes = [
+        obj for obj in doc.Objects
+        if hasattr(obj, "Shape")
+        and hasattr(obj, "ViewObject")
+        and obj.ViewObject.Visibility
+    ]
+
+    compound = doc.addObject("Part::Compound", compound_name)
+    compound.Links = visible_shapes
+
+    doc.recompute()
+    doc.saveAs(fcstd_path)
+    Mesh.export([compound], stl_path)
+
+
+def make_base_with_corner_holes(doc, name, plate_height):
+    base_min_x = -EXTEND_XY
+    base_min_y = -EXTEND_XY
+    base_max_x = SIZE_X + EXTEND_XY
+    base_max_y = SIZE_Y + EXTEND_XY
+
+    base = add_box(
+        doc,
+        name,
+        SIZE_X + 2 * EXTEND_XY,
+        SIZE_Y + 2 * EXTEND_XY,
+        plate_height,
+        base_min_x,
+        base_min_y,
+        0,
+    )
+
+    hole_centers = [
+        (base_min_x + FS, base_min_y + FS),
+        (base_max_x - FS, base_min_y + FS),
+        (base_min_x + FS, base_max_y - FS),
+        (base_max_x - FS, base_max_y - FS),
+    ]
+
+    tools = []
+
+    for i, (x, y) in enumerate(hole_centers, start=1):
+        h = add_cylinder(
+            doc,
+            f"{name}CornerHoleTool_{i:03d}",
+            FD / 2.0,
+            plate_height + 0.2,
+            x,
+            y,
+            -0.1,
+        )
+        tools.append(h)
+
+    result = cut_sequence(doc, base, tools, f"{name}CornerCut")
+    result.Label = name + "WithCornerHoles"
+    return result
+
+
 def make_hole_tool_cylinder(doc, name, x, y, z, radius, height):
-    tool = doc.addObject("Part::Cylinder", name)
-    tool.Radius = radius
-    tool.Height = height
-    tool.Placement.Base = App.Vector(x, y, z)
+    tool = add_cylinder(doc, name, radius, height, x, y, z)
     tool.ViewObject.Visibility = False
     return tool
 
@@ -155,6 +257,7 @@ def make_hole_tool_cone(doc, name, x, y, z, bottom_radius, top_radius, height):
     tool.Placement.Base = App.Vector(x, y, z)
     tool.ViewObject.Visibility = False
     return tool
+
 
 def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     z = TOTAL_HEIGHT - raw_z if TOTAL_HEIGHT > 0 else raw_z
@@ -177,10 +280,15 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     cone_height = min(HOLE_CONE_HEIGHT, remaining)
     bottom_height = remaining - cone_height
 
-    cyl = doc.addObject("Part::Cylinder", f"Cylinder_{index:03d}")
-    cyl.Radius = outer_radius
-    cyl.Height = z
-    cyl.Placement.Base = App.Vector(x, y, BASE_HEIGHT)
+    cyl = add_cylinder(
+        doc,
+        f"Cylinder_{index:03d}",
+        outer_radius,
+        z,
+        x,
+        y,
+        BASE_HEIGHT,
+    )
 
     tools = []
 
@@ -229,23 +337,17 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
             )
         )
 
-    current = cyl
+    current = cut_sequence(doc, cyl, tools, f"CylinderHoleCut_{index:03d}")
 
-    for n, tool in enumerate(tools, start=1):
-        cut = doc.addObject("Part::Cut", f"CylinderHoleCut_{index:03d}_{n}")
-        cut.Base = current
-        cut.Tool = tool
-
-        current.ViewObject.Visibility = False
-        tool.ViewObject.Visibility = False
-
-        current = cut
-
-    # грибок на дне отверстия
-    stem = doc.addObject("Part::Cylinder", f"MushroomStem_{index:03d}")
-    stem.Radius = G1D / 2.0
-    stem.Height = G1H
-    stem.Placement.Base = App.Vector(x, y, hole_bottom_z)
+    stem = add_cylinder(
+        doc,
+        f"MushroomStem_{index:03d}",
+        G1D / 2.0,
+        G1H,
+        x,
+        y,
+        hole_bottom_z,
+    )
 
     cap = doc.addObject("Part::Cone", f"MushroomCap_{index:03d}")
     cap.Radius1 = G2B / 2.0
@@ -269,14 +371,12 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     fuse2.Label = f"CylinderWithSteppedBlindHoleAndMushroom_{index:03d}"
     return fuse2
 
+
 def make_wall_hole(doc, name, center, direction, length):
-    direction = direction.normalize()
+    direction = normalized(direction)
     base = center - direction.multiply(length / 2.0)
 
-    hole = doc.addObject("Part::Cylinder", name)
-    hole.Radius = DD / 2.0
-    hole.Height = length
-    hole.Placement.Base = base
+    hole = add_cylinder(doc, name, DD / 2.0, length, base.x, base.y, base.z)
     hole.Placement.Rotation = App.Rotation(App.Vector(0, 0, 1), direction)
     hole.ViewObject.Visibility = False
 
@@ -288,8 +388,7 @@ def make_holder(doc, index, input_x, input_y):
 
     holder_z = BASE_HEIGHT + HZ
 
-    # HX — вдоль края базы
-    # HY — наружу / вглубь от края базы
+    # HX — вдоль края базы, HY — наружу от края базы
     if edge in ("LEFT", "RIGHT"):
         holder_x = HY
         holder_y = HX
@@ -324,11 +423,16 @@ def make_holder(doc, index, input_x, input_y):
         holder_min_x = input_x - holder_x / 2.0
         holder_min_y = SIZE_Y
 
-    holder = doc.addObject("Part::Box", f"Holder_{index:03d}")
-    holder.Length = holder_x
-    holder.Width = holder_y
-    holder.Height = holder_z
-    holder.Placement.Base = App.Vector(holder_min_x, holder_min_y, 0)
+    holder = add_box(
+        doc,
+        f"Holder_{index:03d}",
+        holder_x,
+        holder_y,
+        holder_z,
+        holder_min_x,
+        holder_min_y,
+        0,
+    )
 
     pocket_z = holder_z - PZ
     pocket_height = PZ + 0.1
@@ -411,65 +515,98 @@ def make_holder(doc, index, input_x, input_y):
             )
         )
 
-    current = holder
-
-    for n, tool in enumerate(tools, start=1):
-        cut = doc.addObject("Part::Cut", f"HolderCut_{index:03d}_{n}")
-        cut.Base = current
-        cut.Tool = tool
-
-        current.ViewObject.Visibility = False
-        tool.ViewObject.Visibility = False
-
-        current = cut
-
+    current = cut_sequence(doc, holder, tools, f"HolderCut_{index:03d}")
     current.Label = f"HolderOutsideWithPocketAndWallHoles_{index:03d}"
     return current
 
-def make_base_with_corner_holes(doc):
-    base_min_x = -EXTEND_XY
-    base_min_y = -EXTEND_XY
+def make_counterpart_corner_stands(doc):
+    z0 = COUNTERPART_HEIGHT
+    h = COUNTERPART_STANDS_HEIGHT
+    t = COUNTERPART_STANDS_THICKNESS
+    l = COUNTERPART_STANDS_LENGTH
+    half_t = t / 2.0
 
-    base_max_x = SIZE_X + EXTEND_XY
-    base_max_y = SIZE_Y + EXTEND_XY
+    slot_z = (
+        COUNTERPART_HEIGHT
+        + COUNTERPART_STANDS_HEIGHT
+        - COUNTERPART_STANDS_POS_THICKNESS
+    )
 
-    base = doc.addObject("Part::Box", "Base")
-    base.Length = SIZE_X + 2 * EXTEND_XY
-    base.Width = SIZE_Y + 2 * EXTEND_XY
-    base.Height = BASE_HEIGHT
-    base.Placement.Base = App.Vector(base_min_x, base_min_y, 0)
+    slot = add_box(
+        doc,
+        "CounterpartPositioningBoardTool",
+        SIZE_X,
+        SIZE_Y,
+        COUNTERPART_STANDS_POS_THICKNESS + 0.1,
+        0,
+        0,
+        slot_z,
+    )
 
-    hole_centers = [
-        (base_min_x + FS, base_min_y + FS),
-        (base_max_x - FS, base_min_y + FS),
-        (base_min_x + FS, base_max_y - FS),
-        (base_max_x - FS, base_max_y - FS),
+    corners = [
+        # bottom-left
+        [
+            (0, -half_t, l, t),
+            (-half_t, 0, t, l),
+        ],
+
+        # bottom-right
+        [
+            (SIZE_X - l, -half_t, l, t),
+            (SIZE_X - half_t, 0, t, l),
+        ],
+
+        # top-left
+        [
+            (0, SIZE_Y - half_t, l, t),
+            (-half_t, SIZE_Y - l, t, l),
+        ],
+
+        # top-right
+        [
+            (SIZE_X - l, SIZE_Y - half_t, l, t),
+            (SIZE_X - half_t, SIZE_Y - l, t, l),
+        ],
     ]
 
-    current = base
+    for ci, legs in enumerate(corners, start=1):
+        leg_objs = []
 
-    for i, (x, y) in enumerate(hole_centers, start=1):
-        hole = doc.addObject("Part::Cylinder", f"BaseCornerHoleTool_{i:03d}")
-        hole.Radius = FD / 2.0
-        hole.Height = BASE_HEIGHT + 0.2
-        hole.Placement.Base = App.Vector(x, y, -0.1)
+        for li, (x, y, lx, ly) in enumerate(legs, start=1):
+            leg_objs.append(
+                add_box(
+                    doc,
+                    f"CounterpartCornerStand_{ci:03d}_{li:03d}",
+                    lx,
+                    ly,
+                    h,
+                    x,
+                    y,
+                    z0,
+                )
+            )
 
-        cut = doc.addObject("Part::Cut", f"BaseWithCornerHole_{i:03d}")
-        cut.Base = current
-        cut.Tool = hole
+        fuse = doc.addObject("Part::Fuse", f"CounterpartCornerStandFuse_{ci:03d}")
+        fuse.Base = leg_objs[0]
+        fuse.Tool = leg_objs[1]
 
-        current.ViewObject.Visibility = False
-        hole.ViewObject.Visibility = False
+        cut = doc.addObject("Part::Cut", f"CounterpartCornerStandWithSlot_{ci:03d}")
+        cut.Base = fuse
+        cut.Tool = slot
 
-        current = cut
+        leg_objs[0].ViewObject.Visibility = False
+        leg_objs[1].ViewObject.Visibility = False
+        fuse.ViewObject.Visibility = False
 
-    current.Label = "BaseWithCornerHoles"
-    return current
+        cut.Label = f"CounterpartCornerStandWithBoardSlot_{ci:03d}"
 
-def build_model():
+    slot.ViewObject.Visibility = False
+
+
+def build_main_model():
     doc = App.newDocument("GeneratedPart")
 
-    make_base_with_corner_holes(doc)
+    make_base_with_corner_holes(doc, "Base", BASE_HEIGHT)
 
     for i, (x, y, z) in enumerate(read_csv_points(POINTS_CSV_PATH, 3), start=1):
         make_cylinder_with_blind_hole(doc, i, x, y, z)
@@ -477,30 +614,27 @@ def build_model():
     for i, (x, y) in enumerate(read_csv_points(HOLDERS_CSV_PATH, 2), start=1):
         make_holder(doc, i, x, y)
 
-    doc.recompute()
-    doc.saveAs(OUTPUT_PATH)
+    export_visible_as_stl(doc, OUTPUT_PATH, STL_PATH, "ExportCompound")
 
-    solid_objects = [
-        obj for obj in doc.Objects
-        if hasattr(obj, "Shape") and not obj.ViewObject.Visibility is False
-    ]
-
-    compound = doc.addObject("Part::Compound", "ExportCompound")
-    compound.Links = solid_objects
-
-    doc.recompute()
-
-    Mesh.export([compound], STL_PATH)
-
-    print(f"STL: {STL_PATH}")
     Gui.ActiveDocument.ActiveView.fitAll()
 
-    print(f"JSON: {CONFIG_JSON_PATH}")
-    print(f"points.csv: {POINTS_CSV_PATH}")
-    print(f"holders.csv: {HOLDERS_CSV_PATH}")
-    print(f"total_height: {TOTAL_HEIGHT}")
-    print(f"extend_xy: {EXTEND_XY}")
-    print(f"Готово: {OUTPUT_PATH}")
+    print(f"Main FCStd: {OUTPUT_PATH}")
+    print(f"Main STL: {STL_PATH}")
 
 
-build_model()
+def build_counterpart_model():
+    doc = App.newDocument("GeneratedPart_CP")
+
+    make_base_with_corner_holes(doc, "CounterpartBase", COUNTERPART_HEIGHT)
+    make_counterpart_corner_stands(doc)
+
+    export_visible_as_stl(doc, CP_OUTPUT_PATH, CP_STL_PATH, "CounterpartExportCompound")
+
+    Gui.ActiveDocument.ActiveView.fitAll()
+
+    print(f"Counterpart FCStd: {CP_OUTPUT_PATH}")
+    print(f"Counterpart STL: {CP_STL_PATH}")
+
+
+build_main_model()
+build_counterpart_model()
