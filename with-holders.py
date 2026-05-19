@@ -56,6 +56,14 @@ HOLE_TOP_DIAMETER = float(CFG["hole_top_diameter"])
 HOLE_TOP_HEIGHT = float(CFG["hole_top_height"])
 HOLE_CONE_HEIGHT = float(CFG["hole_cone_height"])
 
+MUSHROOM_CFG = CFG.get("mushroom", {})
+
+G1H = float(MUSHROOM_CFG.get("g1h", 1.5))
+G1D = float(MUSHROOM_CFG.get("g1d", 4.2))
+G2B = float(MUSHROOM_CFG.get("g2b", 4.8))
+G2T = float(MUSHROOM_CFG.get("g2t", 2.0))
+G2H = float(MUSHROOM_CFG.get("g2h", 3.0))
+
 HOLDER_CFG = CFG["holder"]
 
 HX = float(HOLDER_CFG["hx"])
@@ -144,7 +152,6 @@ def make_hole_tool_cone(doc, name, x, y, z, bottom_radius, top_radius, height):
     tool.ViewObject.Visibility = False
     return tool
 
-
 def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     z = TOTAL_HEIGHT - raw_z if TOTAL_HEIGHT > 0 else raw_z
 
@@ -156,9 +163,7 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     top_radius = HOLE_TOP_DIAMETER / 2.0
 
     if bottom_radius >= outer_radius or top_radius >= outer_radius:
-        raise ValueError(
-            "Диаметры отверстия должны быть меньше cylinder_diameter"
-        )
+        raise ValueError("Диаметры отверстия должны быть меньше cylinder_diameter")
 
     actual_depth = min(HOLE_DEPTH, z)
 
@@ -232,9 +237,33 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
 
         current = cut
 
-    current.Label = f"CylinderWithSteppedBlindHole_{index:03d}"
-    return current
+    # грибок на дне отверстия
+    stem = doc.addObject("Part::Cylinder", f"MushroomStem_{index:03d}")
+    stem.Radius = G1D / 2.0
+    stem.Height = G1H
+    stem.Placement.Base = App.Vector(x, y, hole_bottom_z)
 
+    cap = doc.addObject("Part::Cone", f"MushroomCap_{index:03d}")
+    cap.Radius1 = G2B / 2.0
+    cap.Radius2 = G2T / 2.0
+    cap.Height = G2H
+    cap.Placement.Base = App.Vector(x, y, hole_bottom_z + G1H)
+
+    fuse1 = doc.addObject("Part::Fuse", f"CylinderWithStem_{index:03d}")
+    fuse1.Base = current
+    fuse1.Tool = stem
+
+    fuse2 = doc.addObject("Part::Fuse", f"CylinderWithMushroom_{index:03d}")
+    fuse2.Base = fuse1
+    fuse2.Tool = cap
+
+    current.ViewObject.Visibility = False
+    stem.ViewObject.Visibility = False
+    cap.ViewObject.Visibility = False
+    fuse1.ViewObject.Visibility = False
+
+    fuse2.Label = f"CylinderWithSteppedBlindHoleAndMushroom_{index:03d}"
+    return fuse2
 
 def make_wall_hole(doc, name, center, direction, length):
     direction = direction.normalize()
