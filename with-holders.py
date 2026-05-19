@@ -77,6 +77,10 @@ PZ = float(HOLDER_CFG["pz"])
 DZ = float(HOLDER_CFG["dz"])
 DD = float(HOLDER_CFG["dd"])
 
+CORNER_HOLES_CFG = CFG.get("corner_holes", {})
+
+FS = float(CORNER_HOLES_CFG.get("fs", 5.0))
+FD = float(CORNER_HOLES_CFG.get("fd", 5.0))
 
 def apply_inverse(x, y):
     if "x" in INVERSE:
@@ -422,15 +426,50 @@ def make_holder(doc, index, input_x, input_y):
     current.Label = f"HolderOutsideWithPocketAndWallHoles_{index:03d}"
     return current
 
+def make_base_with_corner_holes(doc):
+    base_min_x = -EXTEND_XY
+    base_min_y = -EXTEND_XY
 
-def build_model():
-    doc = App.newDocument("GeneratedPart")
+    base_max_x = SIZE_X + EXTEND_XY
+    base_max_y = SIZE_Y + EXTEND_XY
 
     base = doc.addObject("Part::Box", "Base")
     base.Length = SIZE_X + 2 * EXTEND_XY
     base.Width = SIZE_Y + 2 * EXTEND_XY
     base.Height = BASE_HEIGHT
-    base.Placement.Base = App.Vector(-EXTEND_XY, -EXTEND_XY, 0)
+    base.Placement.Base = App.Vector(base_min_x, base_min_y, 0)
+
+    hole_centers = [
+        (base_min_x + FS, base_min_y + FS),
+        (base_max_x - FS, base_min_y + FS),
+        (base_min_x + FS, base_max_y - FS),
+        (base_max_x - FS, base_max_y - FS),
+    ]
+
+    current = base
+
+    for i, (x, y) in enumerate(hole_centers, start=1):
+        hole = doc.addObject("Part::Cylinder", f"BaseCornerHoleTool_{i:03d}")
+        hole.Radius = FD / 2.0
+        hole.Height = BASE_HEIGHT + 0.2
+        hole.Placement.Base = App.Vector(x, y, -0.1)
+
+        cut = doc.addObject("Part::Cut", f"BaseWithCornerHole_{i:03d}")
+        cut.Base = current
+        cut.Tool = hole
+
+        current.ViewObject.Visibility = False
+        hole.ViewObject.Visibility = False
+
+        current = cut
+
+    current.Label = "BaseWithCornerHoles"
+    return current
+
+def build_model():
+    doc = App.newDocument("GeneratedPart")
+
+    make_base_with_corner_holes(doc)
 
     for i, (x, y, z) in enumerate(read_csv_points(POINTS_CSV_PATH, 3), start=1):
         make_cylinder_with_blind_hole(doc, i, x, y, z)
