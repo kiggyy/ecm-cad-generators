@@ -7,6 +7,10 @@ import FreeCADGui as Gui
 import Mesh
 
 
+# ============================================================
+# CONFIG
+# ============================================================
+
 CONFIG_JSON_PATH = globals().get("CONFIG_JSON_PATH", r"C:\temp\config.json")
 CONFIG_JSON_PATH = os.path.abspath(CONFIG_JSON_PATH)
 CONFIG_DIR = os.path.dirname(CONFIG_JSON_PATH)
@@ -87,6 +91,11 @@ COUNTERPART_STANDS_POS_THICKNESS = float(
     COUNTERPART_CFG.get("stands_pos_thickness", 1.0)
 )
 
+
+# ============================================================
+# UTILS
+# ============================================================
+
 def normalized(v):
     v = App.Vector(v)
     v.normalize()
@@ -140,6 +149,8 @@ def read_csv_points(csv_path, expected_cols, apply_inv=True):
 
 
 def nearest_base_edge(x, y):
+    # Важно: edge вычисляется относительно исходной базы,
+    # а не расширенной EXTEND_XY-базы.
     distances = {
         "LEFT": x,
         "RIGHT": SIZE_X - x,
@@ -149,7 +160,19 @@ def nearest_base_edge(x, y):
     return min(distances, key=distances.get)
 
 
+# ============================================================
+# FREECAD API HELPERS
+# ============================================================
+
 def add_box(doc, name, length, width, height, x, y, z):
+    """
+    Создаёт параметрический FreeCAD Box.
+
+    FreeCAD API:
+    - doc.addObject("Part::Box", name) добавляет объект в TreeView.
+    - Length/Width/Height задаются в миллиметрах.
+    - Placement.Base задаёт левый-нижний-нижний угол параллелепипеда.
+    """
     obj = doc.addObject("Part::Box", name)
     obj.Length = length
     obj.Width = width
@@ -159,6 +182,13 @@ def add_box(doc, name, length, width, height, x, y, z):
 
 
 def add_cylinder(doc, name, radius, height, x, y, z):
+    """
+    Создаёт параметрический цилиндр с осью по Z.
+
+    FreeCAD API:
+    - Part::Cylinder по умолчанию ориентирован вдоль локальной оси Z.
+    - Placement.Base задаёт центр нижнего основания цилиндра.
+    """
     obj = doc.addObject("Part::Cylinder", name)
     obj.Radius = radius
     obj.Height = height
@@ -167,6 +197,17 @@ def add_cylinder(doc, name, radius, height, x, y, z):
 
 
 def cut_sequence(doc, base_obj, tools, name_prefix):
+    """
+    Последовательно вычитает tools из base_obj.
+
+    FreeCAD API:
+    - Part::Cut — булева операция разности.
+    - Cut.Base — исходное тело.
+    - Cut.Tool — вычитаемое тело.
+    - Старые промежуточные объекты скрываются через ViewObject.Visibility,
+      чтобы в модели был виден только последний результат, но TreeView
+      сохранял историю построения.
+    """
     current = base_obj
 
     for n, tool in enumerate(tools, start=1):
@@ -183,6 +224,15 @@ def cut_sequence(doc, base_obj, tools, name_prefix):
 
 
 def export_visible_as_stl(doc, fcstd_path, stl_path, compound_name):
+    """
+    Сохраняет FCStd и экспортирует видимую геометрию в STL.
+
+    FreeCAD API:
+    - doc.recompute() пересчитывает дерево зависимостей после всех операций.
+    - Part::Compound объединяет ссылки на видимые тела для единого STL.
+    - Mesh.export экспортирует выбранные объекты в mesh-формат STL.
+    - doc.saveAs сохраняет весь документ с историей операций.
+    """
     doc.recompute()
 
     visible_shapes = [
@@ -199,6 +249,10 @@ def export_visible_as_stl(doc, fcstd_path, stl_path, compound_name):
     doc.saveAs(fcstd_path)
     Mesh.export([compound], stl_path)
 
+
+# ============================================================
+# BASE
+# ============================================================
 
 def make_base_with_corner_holes(doc, name, plate_height):
     base_min_x = -EXTEND_XY
@@ -243,6 +297,10 @@ def make_base_with_corner_holes(doc, name, plate_height):
     return result
 
 
+# ============================================================
+# TUBES / CYLINDERS
+# ============================================================
+
 def make_hole_tool_cylinder(doc, name, x, y, z, radius, height):
     tool = add_cylinder(doc, name, radius, height, x, y, z)
     tool.ViewObject.Visibility = False
@@ -250,6 +308,13 @@ def make_hole_tool_cylinder(doc, name, x, y, z, radius, height):
 
 
 def make_hole_tool_cone(doc, name, x, y, z, bottom_radius, top_radius, height):
+    """
+    Создаёт усечённый конус для вычитания.
+
+    FreeCAD API:
+    - Part::Cone задаётся Radius1, Radius2 и Height.
+    - Radius1 — радиус нижнего основания, Radius2 — верхнего.
+    """
     tool = doc.addObject("Part::Cone", name)
     tool.Radius1 = bottom_radius
     tool.Radius2 = top_radius
@@ -339,6 +404,7 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
 
     current = cut_sequence(doc, cyl, tools, f"CylinderHoleCut_{index:03d}")
 
+    # Грибок на дне глухого отверстия.
     stem = add_cylinder(
         doc,
         f"MushroomStem_{index:03d}",
@@ -355,6 +421,7 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     cap.Height = G2H
     cap.Placement.Base = App.Vector(x, y, hole_bottom_z + G1H)
 
+    # Part::Fuse объединяет тела без потери истории построения.
     fuse1 = doc.addObject("Part::Fuse", f"CylinderWithStem_{index:03d}")
     fuse1.Base = current
     fuse1.Tool = stem
@@ -372,7 +439,19 @@ def make_cylinder_with_blind_hole(doc, index, x, y, raw_z):
     return fuse2
 
 
+# ============================================================
+# HOLDERS
+# ============================================================
+
 def make_wall_hole(doc, name, center, direction, length):
+    """
+    Создаёт горизонтальный цилиндр-резак для отверстия в стенке holder-а.
+
+    FreeCAD API:
+    - Цилиндр изначально направлен вдоль Z.
+    - App.Rotation(App.Vector(0,0,1), direction) поворачивает локальную
+      Z-ось цилиндра в нужный вектор direction.
+    """
     direction = normalized(direction)
     base = center - direction.multiply(length / 2.0)
 
@@ -388,7 +467,7 @@ def make_holder(doc, index, input_x, input_y):
 
     holder_z = BASE_HEIGHT + HZ
 
-    # HX — вдоль края базы, HY — наружу от края базы
+    # HX — вдоль края базы, HY — наружу от края базы.
     if edge in ("LEFT", "RIGHT"):
         holder_x = HY
         holder_y = HX
@@ -519,6 +598,11 @@ def make_holder(doc, index, input_x, input_y):
     current.Label = f"HolderOutsideWithPocketAndWallHoles_{index:03d}"
     return current
 
+
+# ============================================================
+# COUNTERPART
+# ============================================================
+
 def make_counterpart_corner_stands(doc):
     z0 = COUNTERPART_HEIGHT
     h = COUNTERPART_STANDS_HEIGHT
@@ -526,6 +610,9 @@ def make_counterpart_corner_stands(doc):
     l = COUNTERPART_STANDS_LENGTH
     half_t = t / 2.0
 
+    # Плата-резак: вычитает из уголков место под плату толщиной
+    # COUNTERPART_STANDS_POS_THICKNESS. Верх вычитания совпадает
+    # с верхом уголков.
     slot_z = (
         COUNTERPART_HEIGHT
         + COUNTERPART_STANDS_HEIGHT
@@ -543,6 +630,7 @@ def make_counterpart_corner_stands(doc):
         slot_z,
     )
 
+    # Контур исходной базы проходит по середине толщины стенок уголков.
     corners = [
         # bottom-left
         [
@@ -603,7 +691,12 @@ def make_counterpart_corner_stands(doc):
     slot.ViewObject.Visibility = False
 
 
+# ============================================================
+# BUILD
+# ============================================================
+
 def build_main_model():
+    # FreeCAD API: App.newDocument создаёт отдельный документ/чертёж.
     doc = App.newDocument("GeneratedPart")
 
     make_base_with_corner_holes(doc, "Base", BASE_HEIGHT)
@@ -616,6 +709,7 @@ def build_main_model():
 
     export_visible_as_stl(doc, OUTPUT_PATH, STL_PATH, "ExportCompound")
 
+    # FreeCAD GUI API: подогнать вид под всю модель.
     Gui.ActiveDocument.ActiveView.fitAll()
 
     print(f"Main FCStd: {OUTPUT_PATH}")
